@@ -1,0 +1,155 @@
+name: CatsVsDogs CI-CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: 1 - Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: catsvsdogs:build
+          build-args: GIT_SHA=${{ github.sha }}
+          cache-to: type=gha,mode=max
+
+      - name: Show built image
+        run: docker images catsvsdogs
+
+  test:
+    name: 2 - Test
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r app/requirements-dev.txt
+
+      - name: Run unit tests
+        working-directory: app
+        run: python -m pytest -v
+
+  publish:
+    name: 3 - Publish image
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
+          echo "SHORT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: GIT_SHA=${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: |
+            ${{ env.IMAGE }}:v${{ github.run_number }}
+            ${{ env.IMAGE }}:${{ env.SHORT_SHA }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+
+      - name: Show published tags
+        run: |
+          echo "Published image: ${IMAGE}"
+          echo "Version tag    : v${{ github.run_number }}"
+          echo "Commit tag     : ${SHORT_SHA}"
+
+  deploy:
+    name: 4 - Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    needs: publish
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
+
+      - name: Create Kubernetes cluster (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: catsvsdogs
+
+      - name: Cluster info
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+
+      - name: Create image pull secret
+        run: |
+          kubectl create secret docker-registry ghcr-pull \
+            --docker-server=ghcr.io \
+            --docker-username=${{ github.actor }} \
+            --docker-password=${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy new image version
+        run: |
+          sed -i "s|IMAGE_PLACEHOLDER|${IMAGE}:v${{ github.run_number }}|" k8s/deployment.yaml
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deployment/catsvsdogs-deployment --timeout=180s
+
+      - name: Deployment evidence
+        run: |
+          kubectl get deployments
+          kubectl get pods -o wide
+          kubectl get svc
+          echo "Image in use:"
+          kubectl get deployment catsvsdogs-deployment -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+          kubectl rollout history deployment/catsvsdogs-deployment
+
+      - name: Verify application is accessible
+        run: |
+          kubectl port-forward svc/catsvsdogs-service 8080:80 &
+          sleep 8
+          echo "--- /health ---"
+          curl -sf http://localhost:8080/health
+          echo
+          echo "--- home page ---"
+          curl -sf http://localhost:8080/ | grep -i "cats vs dogs"
+          echo "Application is running and reachable on Kubernetes."
