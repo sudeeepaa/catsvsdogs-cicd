@@ -3,7 +3,7 @@ from flask import Flask, jsonify, abort, redirect, url_for, render_template_stri
 
 app = Flask(__name__)
 
-APP_VERSION = "1.0"
+APP_VERSION = "2.0"
 GIT_SHA = os.environ.get("GIT_SHA", "local")[:7]
 
 votes = {"cats": 0, "dogs": 0}
